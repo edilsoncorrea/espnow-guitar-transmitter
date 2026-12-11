@@ -143,4 +143,6 @@ ESP-NOW unicast waits for an acknowledgement and retries lost packets. For live 
 
 ## License
 
-No license has been chosen yet. Until one is added, all rights are reserved by the author.
+[MIT](LICENSE). Copyright (c) 2026 Edilson Correa.
+
+The hardware design is provided as is, without warranty. Build it at your own risk.
