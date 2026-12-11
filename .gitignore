@@ -1,0 +1,6 @@
+# Your encryption key and transmitter MAC: never commit
+include/secrets.h
+
+# PlatformIO
+.pio/
+.vscode/

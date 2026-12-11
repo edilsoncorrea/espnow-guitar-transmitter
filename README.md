@@ -1,58 +1,146 @@
-# espnow-guitar-transmitter
+# ESP-NOW Guitar Transmitter
 
-Transmissor digital sem fio para guitarra feito com um par de **ESP32-C3**, com foco em **latência baixa** (meta de 5 a 10 ms).
-
-> Status: ideia / planejamento. Ainda não há firmware nem hardware montado.
-
-## Visão geral
-
-O transmissor fica preso na guitarra: digitaliza o sinal, monta pacotes de áudio e envia pelo rádio de 2,4 GHz. O receptor fica junto do amplificador ou da pedaleira: recebe os pacotes, reconstrói o áudio e entrega num jack P10.
+A low-latency, encrypted, digital wireless system for electric guitar, built from two **ESP32-C3** boards and two cheap I2S audio modules. Total parts cost is around US$ 30.
 
 ```
-TRANSMISSOR (na guitarra)
-Guitarra -> Buffer de entrada -> ADC I2S -> ESP32-C3
-            (TL072, 1 MΩ)        (PCM1808)   (pacotes a 32 kHz)
-                                                  |
-                                                  |  rádio 2,4 GHz
-                                                  |  broadcast, criptografado (AES-CTR)
-                                                  v
-RECEPTOR (junto ao amplificador)
-Amp/pedaleira <- Saída P10 <- DAC I2S <- ESP32-C3
-                  (nível de     (PCM5102A)  (buffer de 2 a 3 pacotes)
-                   linha)
+TRANSMITTER (on the guitar strap)
+Guitar ─► Input buffer ─► PCM1808 ADC ─► ESP32-C3 ─┐
+          (MCP6002, 1 MΩ)  (I2S, 24-bit)            │  2.4 GHz ESP-NOW broadcast
+                                                    │  AES-128-CTR encrypted
+RECEIVER (next to the amp)                          ▼
+Amp ◄── 6.35 mm jack ◄── PCM5102A DAC ◄── ESP32-C3 (jitter buffer)
 ```
 
-## Decisões tomadas
+> **Status: untested prototype.** The firmware passes a compile check against Arduino-ESP32 4.0 (ESP-IDF 6.1) and the jitter buffer logic was checked in a simulation, but the hardware has not been built and measured yet. Expect to tune things. Issues and pull requests are welcome.
 
-- **Microcontrolador:** ESP32-C3 nos dois lados (um núcleo só, RISC-V a 160 MHz). Se rádio e áudio disputarem demais o processador, o plano B é o ESP32-S3, que tem dois núcleos.
-- **Conversores externos por I2S:** o ADC e o DAC internos do ESP32 são ruins para áudio.
-  - ADC: **PCM1808** (24 bits). Precisa de clock mestre (MCLK), que o C3 gera pelo I2S. Alternativa: CS5343.
-  - DAC: **PCM5102A**, que gera o próprio clock.
-- **Entrada de alta impedância:** buffer com **TL072** (ou JFET) com cerca de 1 MΩ antes do ADC.
-- **Taxa de amostragem inicial:** 32 kHz, mono, para dar folga ao C3. Subir para 48 kHz se sobrar processamento.
-- **Transporte:** pacotes em **broadcast, sem ACK e sem reenvio**. Um pacote atrasado não serve para áudio, e os reenvios do unicast causam picos de atraso. O receptor descarta pacotes que não venham do MAC do transmissor.
-- **Protocolo:** começar com ESP-NOW em broadcast. Opção futura: protocolo próprio com quadros 802.11 brutos (`esp_wifi_80211_tx` + modo promíscuo), com número de sequência próprio e redundância contra perda.
-- **Criptografia: mantida.** AES-CTR feito no próprio C3 (AES por hardware), aplicado no broadcast. O custo é de poucos microssegundos por pacote, desprezível perto dos milissegundos do buffer. (A criptografia nativa do ESP-NOW só funciona em unicast, por isso a escolha do AES-CTR próprio.)
+## Features
 
-## Orçamento de latência (estimativa)
+- **Latency of about 8–10 ms** end to end with the defaults (estimate, see below).
+- **Encrypted audio**: AES-128-CTR with a key shared by both boards, using the ESP32-C3 AES hardware.
+- **No retries, no ACKs**: packets go out as ESP-NOW broadcast, so a lost packet is concealed instead of arriving late.
+- **Packet loss concealment**: the last frame is repeated and faded out, so short dropouts don't click.
+- **Clock drift compensation**: the receiver drops or repeats a single sample now and then to keep its buffer at the target size.
+- **Transmitter lock**: the receiver only plays audio from your transmitter's MAC address.
 
-| Etapa | Tempo aproximado |
+## Hardware
+
+| Side | Parts |
 |---|---|
-| Pacote de áudio (ex.: 80 amostras a 32 kHz) | 2,5 ms |
-| Buffer de jitter no receptor (2 a 3 pacotes) | 3 a 5 ms |
-| Rádio, ADC, DAC e criptografia | < 1 ms |
-| **Total** | **cerca de 5 a 10 ms** |
+| Transmitter | ESP32-C3 SuperMini, PCM1808 ADC module, MCP6002 op-amp buffer, 6.35 mm input jack, LiPo + TP4056 + MT3608 |
+| Receiver | ESP32-C3 SuperMini, PCM5102A DAC module (GY-PCM5102), 6.35 mm output jack, USB-C or LiPo power |
 
-Para comparação, sistemas comerciais (Boss, Line 6) ficam por volta de 2 a 3 ms. Abaixo de uns 10 ms a maioria dos guitarristas não percebe atraso.
+- Full parts list with links: [docs/bill-of-materials.md](docs/bill-of-materials.md)
+- Schematics and wiring tables: [docs/wiring.md](docs/wiring.md)
 
-## Pontos de atenção
+| Input buffer | ADC wiring |
+|---|---|
+| ![Input buffer](docs/schematics/tx-input-buffer.svg) | ![ADC wiring](docs/schematics/tx-adc-wiring.svg) |
 
-- **Alimentação:** bateria (LiPo 1S) com regulador de 3,3 V de baixo ruído em cada lado. A parte analógica precisa de alimentação filtrada e separada do rádio, senão aparece chiado. O PCM1808 usa 5 V no lado analógico.
-- **Clocks diferentes:** os dois ESP32 nunca rodam exatamente na mesma frequência, então o buffer do receptor esvazia ou transborda aos poucos. Solução: reamostragem adaptativa leve, ou descartar/duplicar uma amostra de vez em quando.
-- **Perda de pacotes:** não há tempo para retransmitir. Repetir a última amostra ou fazer um fade quando faltar um pacote, para evitar estalos.
-- **Interferência em 2,4 GHz:** fixar um canal Wi-Fi pouco usado e não conectar os ESP32 a nenhuma rede.
-- **Taxa do rádio:** na taxa padrão do ESP-NOW (1 Mbps), 48 kHz/16 bits fica no limite. Subir a taxa de PHY (`esp_now_set_peer_rate_config` ou `esp_wifi_config_espnow_rate`, conforme a versão do ESP-IDF).
+| Receiver wiring | Power |
+|---|---|
+| ![Receiver](docs/schematics/rx-dac-wiring.svg) | ![Power](docs/schematics/power.svg) |
 
-## Materiais
+Why external converters? The ESP32's built-in ADC and DAC are too noisy and non-linear for audio.
 
-Veja [docs/lista-de-materiais.md](docs/lista-de-materiais.md).
+## Firmware
+
+The firmware is one [PlatformIO](https://platformio.org/) project with two environments, `transmitter` and `receiver`, built on the Arduino-ESP32 core (3.x or newer) through the [pioarduino](https://github.com/pioarduino/platform-espressif32) platform.
+
+```
+include/
+  config.h            shared settings: sample rate, frame size, pins, channel, buffer
+  protocol.h          packet format
+  audio_crypto.h      AES-128-CTR wrapper (mbedtls, hardware accelerated)
+  radio.h             Wi-Fi / ESP-NOW setup
+  secrets.example.h   template for your key and transmitter MAC
+src/transmitter/      I2S capture -> encrypt -> broadcast
+src/receiver/         receive -> jitter buffer -> decrypt -> I2S playback
+tools/genkey.py       generates a random AES key
+tools/schematics.py   regenerates the schematic SVGs (schemdraw)
+```
+
+### Getting started
+
+1. **Create your secrets file** (it is git-ignored):
+
+   ```sh
+   cp include/secrets.example.h include/secrets.h
+   python3 tools/genkey.py      # paste the output over AUDIO_KEY in include/secrets.h
+   ```
+
+2. **Flash the transmitter** and open the serial monitor:
+
+   ```sh
+   pio run -e transmitter -t upload
+   pio device monitor
+   ```
+
+   It prints its MAC address at boot. Copy it into `TRANSMITTER_MAC` in `include/secrets.h`.
+   (If you leave it all zeros, the receiver locks onto the first transmitter it hears.)
+
+3. **Flash the receiver** with the same `secrets.h`:
+
+   ```sh
+   pio run -e receiver -t upload
+   ```
+
+4. Both boards print statistics once per second: packets per second, concealed frames and drift corrections. The transmitter also prints the input peak level, which helps you check the buffer gain.
+
+### Main settings (`include/config.h`)
+
+| Setting | Default | Notes |
+|---|---|---|
+| `AUDIO_SAMPLE_RATE` | 32000 | 48000 also works on a clean channel. |
+| `FRAME_SAMPLES` | 64 | Samples per packet (2 ms). Smaller = lower latency, more packets per second. |
+| `JITTER_TARGET_FRAMES` | 2 | Frames buffered on the receiver. 1 for minimum latency, 3–4 if you hear dropouts. |
+| `WIFI_CHANNEL` | 6 | Pick the quietest channel where you play. |
+| `ESPNOW_PHY_RATE` | 12 Mbps | Higher rate = less time on air, slightly less range. |
+| `OUTPUT_GAIN` | 0.53 | About unity gain from guitar to amp. |
+
+## How it works
+
+### Latency budget (estimate)
+
+| Stage | Time |
+|---|---|
+| Filling one packet (64 samples at 32 kHz) | 2.0 ms |
+| ADC + DAC digital filters (PCM5102A in low-latency mode) | ~1.0 ms |
+| Radio (160-byte packet at 12 Mbps, plus queueing) | < 0.5 ms |
+| Receiver jitter buffer (2 frames) | ~4.0 ms |
+| DAC DMA buffering | ~1.0 ms |
+| **Total** | **~8–10 ms** |
+
+For comparison, commercial digital guitar systems are around 2–3 ms. Most players don't notice delays below about 10 ms (sound travels about 3 m in 10 ms). Lowering `JITTER_TARGET_FRAMES` to 1 and `FRAME_SAMPLES` to 32 brings the estimate down to about 4–5 ms if the radio link is clean.
+
+### Packet format
+
+```
+offset  size  field
+0       2     magic 0x4754
+2       1     version (1)
+3       1     flags (reserved)
+4       8     session (random, new at every transmitter boot)
+12      4     seq (packet counter)
+16      128   64 x int16 mono samples, AES-128-CTR encrypted
+```
+
+The CTR counter block is `session (8 bytes) | seq (4 bytes) | block index (4 bytes)`, so it never repeats with the same key: the session changes at every boot and `seq` changes at every packet.
+
+### Why broadcast and not unicast?
+
+ESP-NOW unicast waits for an acknowledgement and retries lost packets. For live audio a retried packet usually arrives too late to be played, and the retries cause latency spikes. Broadcast sends each packet once. The downside is that ESP-NOW's own encryption only works for unicast, which is why the payload is encrypted with AES-CTR in the firmware instead. Encryption costs a few microseconds per packet, which is negligible next to the 2 ms frame.
+
+### Security notes
+
+- CTR mode keeps the audio **confidential**: without the key, nobody can listen in. It does **not authenticate** packets. Someone who knows your transmitter's MAC could inject packets that decode as noise. For a guitar link this risk is low; adding a truncated MAC (e.g. AES-CMAC) would close it.
+- Never commit `include/secrets.h`. If a key is ever pushed by mistake, generate a new one: deleting the file does not remove it from the git history.
+
+### Known limitations and ideas
+
+- The ESP32-C3 has a single core shared by the radio and the audio. If you hear glitches at 48 kHz, go back to 32 kHz or move to an ESP32-S3 (two cores).
+- 2.4 GHz is shared with Wi-Fi and Bluetooth. Crowded venues will cause more concealed frames.
+- Possible next step: a custom protocol on raw 802.11 frames (`esp_wifi_80211_tx`) with forward error correction, keeping the same encryption.
+
+## License
+
+No license has been chosen yet. Until one is added, all rights are reserved by the author.
